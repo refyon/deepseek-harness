@@ -1,0 +1,74 @@
+name: Unofficial Desktop · macOS x64 (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag (e.g. dsh-v0.2.3-alpha.4)'
+        required: true
+        default: 'dsh-v0.2.3-alpha.4'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unofficial-desktop-mac-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+      DSH_DESKTOP_TARGET_PLATFORM: darwin
+      DSH_DESKTOP_TARGET_ARCH: x64
+    steps:
+      - name: Checkout upstream tag
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Report host and source
+        run: |
+          set -euo pipefail
+          echo "arch: $(uname -m)"
+          sw_vers
+          xcodebuild -version || true
+          df -h / || true
+          git rev-parse HEAD
+          node -e "console.log('desktop version:', JSON.parse(require('node:fs').readFileSync('apps/desktop/package.json','utf8')).version)"
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          version: 11.28.5
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24.22.3'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build unsigned DMG (mac-x64)
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Collect artifact
+        run: |
+          set -euo pipefail
+          dmg="$(find apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts -maxdepth 1 -name '*.dmg' | head -n 1)"
+          test -n "$dmg"
+          mkdir -p out
+          cp "$dmg" out/
+          ls -lh out
+          shasum -a 256 out/*.dmg
+          basename "$dmg" > out/name.txt
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: release-artifacts
+          path: out/*
+          if-no-files-found: error
