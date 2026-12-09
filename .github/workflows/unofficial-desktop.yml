@@ -97,7 +97,22 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build unsigned DMG (mac-x64)
-        run: pnpm run package:desktop:mac:x64:unsigned
+        run: |
+          set -o pipefail
+          for attempt in 1 2; do
+            echo "::group::build attempt ${attempt}"
+            if pnpm run package:desktop:mac:x64:unsigned; then
+              echo "::endgroup::"
+              echo "build succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "attempt ${attempt} failed; cleaning target tree before retry"
+            rm -rf apps/desktop/.desktop-build/targets/mac-x64
+            sleep 30
+          done
+          echo "::error::build failed after 2 attempts"
+          exit 1
 
       - name: Build feed and checksums
         run: |
