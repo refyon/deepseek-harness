@@ -1,46 +1,89 @@
-name: Unofficial Desktop · macOS x64 (unsigned)
+name: Unofficial Desktop · macOS x64
 
 on:
+  schedule:
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Upstream release tag (e.g. dsh-v0.2.3-alpha.4)'
-        required: true
-        default: 'dsh-v0.2.3-alpha.4'
+        description: 'Upstream release tag (blank = latest upstream release)'
+        required: false
+      force:
+        description: 'Rebuild even if this tag already has a release'
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: unofficial-desktop-mac-x64
   cancel-in-progress: false
 
 jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          # Failures back off for three hours so a broken build does not burn a run every 30 minutes.
+          latest_run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow .github/workflows/unofficial-desktop.yml --limit 1 --json conclusion,createdAt)"
+          if [ "$FORCE" != "true" ] && [ "$(printf '%s' "$latest_run" | jq -r '.[0].conclusion // ""')" = "failure" ]; then
+            created="$(printf '%s' "$latest_run" | jq -r '.[0].createdAt')"
+            if [ "$(date -d "$created" +%s 2>/dev/null || echo 0)" -gt "$(($(date +%s) - 10800))" ]; then
+              echo "recent failure, backing off"
+              echo "tag=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="$(gh api 'repos/deepseek-ai/deepseek-harness/releases?per_page=20' --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | reverse | .[0].tag_name')"
+          fi
+          test -n "$tag"
+          if [ "$FORCE" != "true" ] && gh release view "unofficial-${tag}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "already published: $tag"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "building $tag"
+
   build:
+    needs: detect
+    if: needs.detect.outputs.tag != ''
     runs-on: macos-15-intel
     timeout-minutes: 240
     env:
       DSH_TELEMETRY_DISABLED: '1'
       DSH_DESKTOP_TARGET_PLATFORM: darwin
       DSH_DESKTOP_TARGET_ARCH: x64
+      TAG: ${{ needs.detect.outputs.tag }}
     steps:
       - name: Checkout upstream tag
         uses: actions/checkout@v7.0.1
         with:
           repository: deepseek-ai/deepseek-harness
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.detect.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Report host and source
+      - name: Verify tag matches desktop version
         run: |
           set -euo pipefail
-          echo "arch: $(uname -m)"
-          sw_vers
-          xcodebuild -version || true
-          df -h / || true
+          want="${TAG#dsh-v}"
+          got="$(node -p "require('./apps/desktop/package.json').version")"
+          test "$want" = "$got"
+          echo "tag $TAG matches desktop version $got"
           git rev-parse HEAD
-          node -e "console.log('desktop version:', JSON.parse(require('node:fs').readFileSync('apps/desktop/package.json','utf8')).version)"
 
       - uses: pnpm/action-setup@v5.0.0
         with:
@@ -56,19 +99,75 @@ jobs:
       - name: Build unsigned DMG (mac-x64)
         run: pnpm run package:desktop:mac:x64:unsigned
 
-      - name: Collect artifact
+      - name: Build feed and checksums
         run: |
           set -euo pipefail
           dmg="$(find apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts -maxdepth 1 -name '*.dmg' | head -n 1)"
           test -n "$dmg"
-          mkdir -p out
-          cp "$dmg" out/
-          ls -lh out
-          shasum -a 256 out/*.dmg
-          basename "$dmg" > out/name.txt
+          name="$(basename "$dmg")"
+          version="$(printf '%s' "$name" | sed -E 's/^deepseek-harness-(.+)-mac-x64-unsigned\.dmg$/\1/')"
+          test "$version" = "${TAG#dsh-v}"
+          sha512="$(openssl dgst -sha512 -binary "$dmg" | base64 -w0)"
+          size="$(stat -c%s "$dmg")"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/unofficial-${TAG}/${name}"
+          {
+            echo "version: ${version}"
+            echo "files:"
+            echo "  - url: ${url}"
+            echo "    sha512: ${sha512}"
+            echo "    size: ${size}"
+            echo "path: ${url}"
+            echo "sha512: ${sha512}"
+            echo "releaseDate: '$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'"
+          } > unofficial-mac-x64.yml
+          cp "$dmg" .
+          sha256sum "$name" > SHA256SUMS.txt
+          {
+            echo "## Unofficial macOS x64 build"
+            echo ""
+            echo "- Upstream tag: \`${TAG}\`"
+            echo "- Build version: \`${version}\`"
+            echo "- DMG: \`${name}\` (${size} bytes)"
+            echo "- Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "Not an official DeepSeek release. Unsigned (ad-hoc) and not notarized;"
+            echo "macOS may require approval under System Settings > Privacy & Security."
+            echo "Includes software under the MIT License; see the upstream repository."
+          } > notes.md
+          cat unofficial-mac-x64.yml
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag="unofficial-${TAG}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$release_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$release_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${TAG} · unofficial macOS x64" \
+            --notes-file notes.md \
+            ./*.dmg unofficial-mac-x64.yml SHA256SUMS.txt
+
+      - name: Keep the ten most recent unofficial releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("unofficial-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | while read -r tag; do
+                test -n "$tag" || continue
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done
 
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: release-artifacts
-          path: out/*
+          path: |
+            ./*.dmg
+            unofficial-mac-x64.yml
+          retention-days: 3
           if-no-files-found: error
