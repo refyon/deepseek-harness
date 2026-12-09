@@ -107,8 +107,8 @@ jobs:
           name="$(basename "$dmg")"
           version="$(printf '%s' "$name" | sed -E 's/^deepseek-harness-(.+)-mac-x64-unsigned\.dmg$/\1/')"
           test "$version" = "${TAG#dsh-v}"
-          sha512="$(openssl dgst -sha512 -binary "$dmg" | base64 -w0)"
-          size="$(stat -c%s "$dmg")"
+          sha512="$(openssl dgst -sha512 -binary "$dmg" | base64 | tr -d '\n')"
+          size="$(wc -c < "$dmg" | tr -d ' ')"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/unofficial-${TAG}/${name}"
           {
             echo "version: ${version}"
@@ -121,7 +121,7 @@ jobs:
             echo "releaseDate: '$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'"
           } > unofficial-mac-x64.yml
           cp "$dmg" .
-          sha256sum "$name" > SHA256SUMS.txt
+          shasum -a 256 "$name" > SHA256SUMS.txt
           {
             echo "## Unofficial macOS x64 build"
             echo ""
