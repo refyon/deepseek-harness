@@ -1,0 +1,97 @@
+name: Publish unofficial desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build run id that produced the release-artifacts artifact'
+        required: true
+      tag:
+        description: 'Upstream release tag the build was made from'
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: unofficial-desktop-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: out
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Build feed and checksums
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          dmg="$(ls out/*.dmg | head -n 1)"
+          name="$(basename "$dmg")"
+          version="$(printf '%s' "$name" | sed -E 's/^deepseek-harness-(.+)-mac-x64-unsigned\.dmg$/\1/')"
+          test -n "$version"
+          sha512="$(openssl dgst -sha512 -binary "$dmg" | base64 -w0)"
+          size="$(stat -c%s "$dmg")"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/unofficial-${TAG}/${name}"
+          {
+            echo "version: ${version}"
+            echo "files:"
+            echo "  - url: ${url}"
+            echo "    sha512: ${sha512}"
+            echo "    size: ${size}"
+            echo "path: ${url}"
+            echo "sha512: ${sha512}"
+            echo "releaseDate: '$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'"
+          } > unofficial-mac-x64.yml
+          (cd out && sha256sum *.dmg) > SHA256SUMS.txt
+          {
+            echo "## Unofficial macOS x64 build"
+            echo ""
+            echo "- Upstream tag: \`${TAG}\`"
+            echo "- Build version: \`${version}\`"
+            echo "- DMG: \`${name}\` (${size} bytes)"
+            echo "- Build run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${{ inputs.run_id }}"
+            echo ""
+            echo "Not an official DeepSeek release. Unsigned (ad-hoc) and not notarized;"
+            echo "macOS may require approval under System Settings > Privacy & Security."
+            echo "Includes software under the MIT License; see the upstream repository."
+          } > notes.md
+          cat unofficial-mac-x64.yml
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          release_tag="unofficial-${TAG}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$release_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$release_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${TAG} · unofficial macOS x64" \
+            --notes-file notes.md \
+            out/*.dmg unofficial-mac-x64.yml SHA256SUMS.txt
+
+      - name: Keep the ten most recent unofficial releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("unofficial-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | while read -r tag; do
+                test -n "$tag" || continue
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done
